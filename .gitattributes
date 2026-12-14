@@ -1,0 +1,4 @@
+* text=auto eol=lf
+# Preserve exact bytes inside released archives, including upstream line endings.
+src/** -text
+*.png binary

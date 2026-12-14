@@ -1,0 +1,53 @@
+{
+  "format": "echomod",
+  "schemaVersion": 1,
+  "id": "echo-music-download-next",
+  "name": "音乐下载 Next",
+  "version": "1.3.0",
+  "description": "下载当前歌曲、播放队列或酷狗歌单，支持选择音质、断点续传、导出 LRC 与封面。修复 Windows 版保存时报「文件已存在」的问题。",
+  "author": "E7G",
+  "license": "MIT",
+  "icon": "icon.svg",
+  "kind": "qml-js",
+  "entry": "entry.mjs",
+  "requires": {
+    "hostVersion": ">=0.1.13",
+    "sdkVersion": ">=1.0.0 <2.0.0",
+    "features": [
+      "lifecycle",
+      "operations",
+      "commands",
+      "storage",
+      "files.dialogs",
+      "files.references",
+      "files.io",
+      "net.downloads",
+      "kugou.api",
+      "ui.pages",
+      "ui.sidebar",
+      "ui.songMenu",
+      "ui.playerbar",
+      "ui.actions",
+      "ui.state",
+      "ui.toast",
+      "playback.context",
+      "playback.queues"
+    ]
+  },
+  "capabilities": [
+    "downloads",
+    "localFiles",
+    "kugouApi"
+  ],
+  "contexts": [
+    "main"
+  ],
+  "tags": [
+    "下载",
+    "音乐",
+    "酷狗",
+    "FLAC",
+    "歌单",
+    "批量"
+  ]
+}
