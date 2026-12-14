@@ -640,7 +640,9 @@ EchoPluginPage {
                             ActionBtn {
                                 small: true; plain: true
                                 symbol: root.ended(row.t) ? "trash" : "close"
-                                hint: root.ended(row.t) ? "移除记录，保留文件" : "取消下载"
+                                hint: root.ended(row.t)
+                                      ? (root.dataState.deleteLocalOnRemove ? "移除记录并删除本地文件" : "移除记录，保留文件")
+                                      : "取消下载"
                                 tone: hovered ? root.danger : root.muted
                                 onClicked: {
                                     if (root.ended(row.t) || !row.t.native) root.run("remove",{id: row.modelData})
@@ -859,6 +861,12 @@ EchoPluginPage {
                     ToggleLine { text: "另存歌曲封面"; field: "saveCover" }
                     ToggleLine { text: "按歌单创建子文件夹"; field: "playlistSubfolder" }
                     ToggleLine { text: "跳过已存在的歌曲"; field: "skipExisting" }
+                    ToggleLine { text: "移除记录时同时删除本地文件"; field: "deleteLocalOnRemove" }
+                    Txt {
+                        Layout.fillWidth: true
+                        text: "开启后会删除音频及同名 LRC、封面；默认关闭。"
+                        color: root.muted; font.pixelSize: 11; wrapMode: Text.Wrap
+                    }
                     RowLayout {
                         Layout.fillWidth: true; spacing: 8
                         readonly property int limit: root.dataState.maxConcurrent || 2
@@ -930,10 +938,15 @@ EchoPluginPage {
     }
     Sheet {
         id: confirmClear
-        width: Math.min(root.width - 16,380); height: 172
+        width: Math.min(root.width - 16,380); height: 188
         contentItem: ColumnLayout {
             Txt { text: "清空已完成记录？"; font.pixelSize: 18; font.weight: Font.Bold }
-            Txt { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "只移除已完成的记录，不会删除本地音乐文件。"; color: root.muted }
+            Txt {
+                Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.muted
+                text: root.dataState.deleteLocalOnRemove
+                    ? "将同时删除已完成歌曲的本地音频、同名 LRC 和封面，且无法恢复。"
+                    : "只移除已完成的记录，不会删除本地音乐文件。"
+            }
             RowLayout {
                 Item { Layout.fillWidth: true }
                 ActionBtn { text: "取消"; onClicked: confirmClear.close() }
