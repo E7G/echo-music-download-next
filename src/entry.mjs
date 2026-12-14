@@ -135,6 +135,7 @@ export function activate(ctx) {
     nameFormat: 'artist-title',
     playlistSubfolder: false,
     skipExisting: true,
+    deleteLocalOnRemove: false,
     maxConcurrent: 2
   };
   let directoryRef = null;
@@ -148,6 +149,7 @@ export function activate(ctx) {
   let jobs = {};
   let watched = {};
   let completionActive = {};
+  let completionPromises = {};
   let jobSources = {};
   let trackMetadata = {};
   const existingNames = Object.create(null);
@@ -226,6 +228,7 @@ export function activate(ctx) {
       nameFormat: settings.nameFormat,
       playlistSubfolder: settings.playlistSubfolder,
       skipExisting: settings.skipExisting,
+      deleteLocalOnRemove: settings.deleteLocalOnRemove,
       maxConcurrent: settings.maxConcurrent,
       directoryReady: Boolean(directoryRef),
       directoryLabel: directoryLabel || '',
@@ -328,6 +331,44 @@ export function activate(ctx) {
     });
   }
 
+  // Delete only files produced beside a completed audio download. The host's
+  // downloads.remove() intentionally preserves completed destinations.
+  function deleteLocalFilesForSnapshot(snapshot) {
+    if (!snapshot || snapshot.state !== 'completed') return Promise.resolve({ deleted: 0 });
+    const file = snapshot.result && snapshot.result.file;
+    if (!file || !file.grantId || !file.revision || !file.path) return Promise.resolve({ deleted: 0 });
+    const audioPath = String(file.path).replace(/\\/g, '/');
+    const parts = audioPath.split('/');
+    if (!audioPath || audioPath.charAt(0) === '/' ||
+        parts.some(function (part) { return !part || part === '.' || part === '..'; })) {
+      return Promise.reject(new Error('下载文件路径无效，已保留下载记录'));
+    }
+    const extension = audioPath.match(/^(.*)\.([^.\/]+)$/);
+    const targets = [Object.assign({}, file, { path: audioPath })];
+    if (extension) {
+      ['.lrc', '.jpg', '.jpeg', '.png', '.webp'].forEach(function (suffix) {
+        targets.push(Object.assign({}, file, { path: extension[1] + suffix }));
+      });
+    }
+    let deleted = 0;
+    return targets.reduce(function (chain, target, index) {
+      return chain.then(function () {
+        return awaitOperation(ctx.files.deleteFile(target)).then(function () {
+          deleted += 1;
+          if (index === 0) delete existingNames[pathKey(target)];
+        }, function (error) {
+          if (error && error.code === 'NotFound') {
+            if (index === 0) delete existingNames[pathKey(target)];
+            return;
+          }
+          throw new Error('删除本地文件失败：' + target.path + '（' + errorText(error) + '）');
+        });
+      });
+    }, Promise.resolve()).then(function () {
+      return { deleted: deleted };
+    });
+  }
+
   function isReserved(key) {
     return reservedNames[key] || Object.keys(snapshots).some(function (id) {
       const old = snapshots[id];
@@ -381,7 +422,8 @@ export function activate(ctx) {
               String(row.sourceKey || '').indexOf(SOURCE_PREFIX) === 0;
           });
           if (!old) throw new Error('下载记录已满，请先移除不再需要的历史记录');
-          return removeTask({ id: old.id });
+          // Automatic history rotation must never remove user audio files.
+          return removeTask({ id: old.id, deleteLocal: false });
         });
       });
       historyCleanup = cleanup.catch(function () {});
@@ -496,9 +538,9 @@ export function activate(ctx) {
         idleTimeoutMs: 30000
       }).then(function (job) {
         return awaitOperation(job.wait()).then(function () {
-          return removeTask({ id: job.id });
+          return removeTask({ id: job.id, deleteLocal: false });
         }, function (error) {
-          if (job.snapshot.state === 'failed') removeTask({ id: job.id }).catch(function () {});
+          if (job.snapshot.state === 'failed') removeTask({ id: job.id, deleteLocal: false }).catch(function () {});
           throw error;
         });
       });
@@ -506,13 +548,15 @@ export function activate(ctx) {
   }
 
   function postProcessTrack(track, resultFile) {
-    if (!track || !resultFile || disposed) return;
-    if (settings.writeLyrics) writeLyrics(track, resultFile).catch(function (error) {
+    if (!track || !resultFile || disposed) return Promise.resolve();
+    const operations = [];
+    if (settings.writeLyrics) operations.push(writeLyrics(track, resultFile).catch(function (error) {
       if (ctx.active) ctx.toast.warning('歌曲已下载，但歌词导出失败：' + errorText(error));
-    });
-    if (settings.saveCover) maybeSaveCover(track, resultFile).catch(function (error) {
+    }));
+    if (settings.saveCover) operations.push(maybeSaveCover(track, resultFile).catch(function (error) {
       if (ctx.active) ctx.toast.warning('歌曲已下载，但封面导出失败：' + errorText(error));
-    });
+    }));
+    return Promise.all(operations);
   }
 
   function waitForJob(job, track, resolved, urlIndex) {
@@ -521,8 +565,8 @@ export function activate(ctx) {
     const headers = source.headers || {};
     return awaitOperation(job.wait()).then(function (result) {
       updateSnapshot(job.snapshot);
-      if (result && result.file) {
-        if (track) postProcessTrack(track, result.file);
+      if (result && result.file && track) {
+        return postProcessTrack(track, result.file).then(function () { return result; });
       }
       return result;
     }, function (error) {
@@ -547,14 +591,19 @@ export function activate(ctx) {
   }
 
   function watchCompletion(job, track, resolved) {
-    if (!job || !job.id || completionActive[job.id]) return;
+    if (!job || !job.id || completionActive[job.id]) return completionPromises[job.id] || Promise.resolve();
     completionActive[job.id] = true;
     const source = resolved || jobSources[job.id] || { urls: [], headers: {} };
-    waitForJob(job, track, source, 0).then(function () {
+    const completion = waitForJob(job, track, source, 0).then(function () {
       completionActive[job.id] = false;
     }, function () {
       completionActive[job.id] = false;
+    }).then(function (result) {
+      delete completionPromises[job.id];
+      return result;
     });
+    completionPromises[job.id] = completion;
+    return completion;
   }
 
   function resolveIdentifiers(track) {
@@ -805,7 +854,7 @@ export function activate(ctx) {
       return ensureDirectory().then(refreshExistingFiles).then(function () {
         const result = addTracks([track], folder, VALID_QUALITIES.indexOf(quality) >= 0 ? quality : settings.quality);
         if (!result.added) throw new Error('歌曲已在队列或目录中');
-        return removeTask({ id: old.id });
+        return removeTask({ id: old.id, deleteLocal: false });
       });
     }
     if (action === 'resume') {
@@ -878,6 +927,8 @@ export function activate(ctx) {
   function removeTask(args) {
     const id = String(args && args.id || '');
     if (!id) return Promise.reject(new Error('缺少任务 ID'));
+    const deleteLocal = args && typeof args.deleteLocal === 'boolean'
+      ? args.deleteLocal : settings.deleteLocalOnRemove;
     if (id.indexOf('local-') === 0) {
       const local = localTasks.find(function (task) { return task.id === id; });
       if (local) { local.cancelled = true; pendingKeys[local.key] = false; }
@@ -886,14 +937,29 @@ export function activate(ctx) {
       publish();
       return Promise.resolve({ removed: true });
     }
-    return awaitOperation(ctx.downloads.remove(id)).then(function () {
-      delete snapshots[id];
-      delete jobs[id];
-      delete watched[id];
-      delete completionActive[id];
-      delete jobSources[id];
-      publish();
-      return { removed: true };
+    // Wait for optional LRC/cover writes so deletion cannot leave new sidecars behind.
+    const pending = deleteLocal && completionPromises[id]
+      ? completionPromises[id].catch(function () {})
+      : Promise.resolve();
+    return pending.then(function () {
+      const loadSnapshot = deleteLocal
+        ? (snapshots[id] ? Promise.resolve(snapshots[id]) : awaitOperation(ctx.downloads.get(id)))
+        : Promise.resolve(null);
+      return loadSnapshot.then(function (snapshot) {
+        const deleteFiles = deleteLocal ? deleteLocalFilesForSnapshot(snapshot) : Promise.resolve({ deleted: 0 });
+        return deleteFiles.then(function (fileResult) {
+          return awaitOperation(ctx.downloads.remove(id)).then(function () {
+            delete snapshots[id];
+            delete jobs[id];
+            delete watched[id];
+            delete completionActive[id];
+            delete completionPromises[id];
+            delete jobSources[id];
+            publish();
+            return { removed: true, deletedFiles: fileResult.deleted };
+          });
+        });
+      });
     });
   }
 
@@ -948,6 +1014,7 @@ export function activate(ctx) {
     if (patch && typeof patch.saveCover === 'boolean') settings.saveCover = patch.saveCover;
     if (patch && typeof patch.playlistSubfolder === 'boolean') settings.playlistSubfolder = patch.playlistSubfolder;
     if (patch && typeof patch.skipExisting === 'boolean') settings.skipExisting = patch.skipExisting;
+    if (patch && typeof patch.deleteLocalOnRemove === 'boolean') settings.deleteLocalOnRemove = patch.deleteLocalOnRemove;
     if (patch && typeof patch.maxConcurrent === 'number') settings.maxConcurrent = Math.max(1, Math.min(4, Math.round(patch.maxConcurrent)));
     return persistSettings().then(function () {
       pumpQueue();
@@ -1162,6 +1229,7 @@ export function activate(ctx) {
         if (typeof storedSettings.saveCover === 'boolean') settings.saveCover = storedSettings.saveCover;
         if (typeof storedSettings.playlistSubfolder === 'boolean') settings.playlistSubfolder = storedSettings.playlistSubfolder;
         if (typeof storedSettings.skipExisting === 'boolean') settings.skipExisting = storedSettings.skipExisting;
+        if (typeof storedSettings.deleteLocalOnRemove === 'boolean') settings.deleteLocalOnRemove = storedSettings.deleteLocalOnRemove;
         if (typeof storedSettings.maxConcurrent === 'number') settings.maxConcurrent = Math.max(1, Math.min(4, Math.round(storedSettings.maxConcurrent)));
       }
       directoryId = String(values[1] || '');
@@ -1189,6 +1257,7 @@ export function activate(ctx) {
     jobs = {};
     watched = {};
     completionActive = {};
+    completionPromises = {};
   });
 
   registerCommands();
